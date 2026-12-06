@@ -1,0 +1,178 @@
+"""Transcription: anime-whisper for text, large-v3 for word-level timing.
+
+anime-whisper is built on a distil model whose timestamp tokens are unusable
+(it emits a start but no end) and whose word alignment crashes CTranslate2, so
+timing never comes from it. Segment boundaries come from the energy gate, and
+the two places that need sub-cue timing borrow large-v3, which ignores
+non-verbal sound and therefore marks where real dialogue begins.
+"""
+import os
+import time
+
+from . import paths
+from .energyseg import segment
+from .subs import (ONOMA_PREFIX, NUMERAL, metrics, write_srt, write_lrc)
+
+SR = 16000
+SHIFT = 0.220        # cancels the systematic onset offset the 200 ms pad introduces
+MIN_ONSET = 0.60     # only split when dialogue starts this far into the cue
+GATE_DB = 6.0
+
+_asr = None
+_onset = None
+
+
+def _load(path, device):
+    from faster_whisper import WhisperModel
+    ct = "int8_float16" if device == "cuda" else "int8"
+    return WhisperModel(path, device=device, compute_type=ct)
+
+
+def load_models(device="cuda", need_onset=True, log=print):
+    global _asr, _onset
+    if _asr is None:
+        log("載入轉寫模型…")
+        _asr = _load(paths.ASR_MODEL(), device)
+    if need_onset and _onset is None:
+        log("載入起點偵測模型…")
+        _onset = _load(paths.ONSET_MODEL(), device)
+    return _asr, _onset
+
+
+def release():
+    global _asr, _onset
+    _asr = _onset = None
+
+
+def transcribe(audio_path, out_dir, device="cuda", log=print, step=None):
+    """Produce <stem>.srt and <stem>.lrc next to out_dir. Returns a metrics dict.
+    `step(j, m, unit)` reports progress inside the file."""
+    step = step or (lambda j, m, unit: None)
+    from faster_whisper.audio import decode_audio
+
+    stem = os.path.splitext(os.path.basename(audio_path))[0]
+    srt_p = os.path.join(out_dir, stem + ".srt")
+    if os.path.exists(srt_p) and os.path.getsize(srt_p) > 0:
+        log(f"  跳過(已存在): {stem}")
+        return None
+
+    step(0, 0, "解碼音訊")
+    audio = decode_audio(audio_path, sampling_rate=SR)
+    dur = len(audio) / SR
+    regions = segment(audio, SR, gate_db=GATE_DB)
+
+    if _asr is None:
+        step(0, 0, "載入轉寫模型")
+    asr, _ = load_models(device, need_onset=False, log=log)
+    t0 = time.time()
+    raw = []
+    for j, r in enumerate(regions, 1):
+        step(j - 1, len(regions), "段落")
+        clip = audio[r["start"]:r["end"]]
+        if len(clip) < SR * 0.15:
+            continue
+        segs, _i = asr.transcribe(
+            clip, language="ja", beam_size=5, vad_filter=False,
+            without_timestamps=True, condition_on_previous_text=False,
+            temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+            compression_ratio_threshold=2.4)
+        text = "".join(x.text for x in segs).strip()
+        if text:
+            raw.append((r["start"], r["end"], text))
+
+    step(len(regions), len(regions), "時間校正")
+    onset_splits = _split_onsets(audio, raw, device, log)
+    countdown_splits = _split_countdowns(audio, raw, device, log)
+    raw.sort(key=lambda x: x[0])
+
+    segments = [(s / SR + SHIFT, e / SR + SHIFT, t) for s, e, t in raw]
+    el = time.time() - t0
+
+    write_srt(segments, srt_p)
+    write_lrc(segments, os.path.join(out_dir, stem + ".lrc"))
+
+    m = metrics(segments, dur)
+    m.update(minutes=dur / 60, elapsed=el / 60, rtf=dur / el if el else 0,
+             onset_splits=onset_splits, countdown_splits=countdown_splits)
+    log(f"  {m['minutes']:.1f}分 / {m['elapsed']:.1f}分 (x{m['rtf']:.1f}) | "
+        f"{m['cues']} 條 | 覆蓋 {m['coverage']}% | 切點 {onset_splits} | "
+        f"倒數 {countdown_splits} | 超長 {m['over_12s']} | 幻聽 {m['hallucinations']}")
+    return m
+
+
+def _onset_model(device, log):
+    global _onset
+    if _onset is None:
+        log("  載入起點偵測模型…")
+        _onset = _load(paths.ONSET_MODEL(), device)
+    return _onset
+
+
+def _words(model, clip, only_numerals=False):
+    segs, _ = model.transcribe(clip, language="ja", beam_size=5, vad_filter=False,
+                               word_timestamps=True, condition_on_previous_text=False)
+    ws = [w for s in segs for w in (s.words or [])]
+    return [w for w in ws if NUMERAL.search(w.word)] if only_numerals else ws
+
+
+def _split_onsets(audio, raw, device, log):
+    """Cue opens with onomatopoeia then real dialogue: cut at the dialogue onset
+    so the line is not readable before it is spoken."""
+    todo = [i for i, (s, e, t) in enumerate(raw)
+            if ONOMA_PREFIX.match(t) and (e - s) / SR > MIN_ONSET + 0.3]
+    if not todo:
+        return 0
+    model = _onset_model(device, log)
+    added, n = [], 0
+    for i in todo:
+        s, e, t = raw[i]
+        ws = _words(model, audio[s:e])
+        if not ws:
+            continue
+        onset = ws[0].start
+        if onset < MIN_ONSET or onset > (e - s) / SR - 0.2:
+            continue
+        m = ONOMA_PREFIX.match(t)
+        head, tail = m.group(1).strip(), t[m.end(1):].strip()
+        if not head or not tail:
+            continue
+        cut = s + int(onset * SR)
+        raw[i] = (s, cut, head)
+        added.append((cut, e, tail))
+        n += 1
+    raw.extend(added)
+    return n
+
+
+def _split_countdowns(audio, raw, device, log):
+    """One number per cue, timed to when it is spoken."""
+    idx = [i for i, (s, e, t) in enumerate(raw)
+           if len(NUMERAL.findall(t)) >= 3 and (e - s) / SR > 1.5]
+    if not idx:
+        return 0
+    model = _onset_model(device, log)
+    added, drop, n = [], set(), 0
+    for i in idx:
+        s, e, t = raw[i]
+        pos = [m.start() for m in NUMERAL.finditer(t)]
+        chunks = [t[a:b].strip() for a, b in zip(pos, pos[1:] + [len(t)])]
+        if pos and pos[0] > 0:
+            chunks[0] = t[:pos[0]].strip() + chunks[0]
+        if len(chunks) < 3:
+            continue
+        ws = _words(model, audio[s:e], only_numerals=True)
+        if len(ws) == len(chunks):
+            starts = [s + int(w.start * SR) for w in ws]
+        else:
+            span = e - s          # a countdown is evenly paced; spread them
+            starts = [s + int(span * k / len(chunks)) for k in range(len(chunks))]
+        if any(b <= a for a, b in zip(starts, starts[1:])):
+            continue
+        drop.add(i)
+        for a, b, txt in zip(starts, starts[1:] + [e], chunks):
+            if txt and b > a:
+                added.append((a, b, txt))
+        n += 1
+    if added:
+        raw[:] = [r for j, r in enumerate(raw) if j not in drop] + added
+    return n
