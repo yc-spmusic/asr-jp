@@ -29,6 +29,7 @@ class App:
 
         self._build()
         self._pump()
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         problems = paths.check()
         if problems:
@@ -52,10 +53,13 @@ class App:
         ttk.Button(top, text="瀏覽…", command=self._pick_folder).grid(row=0, column=2)
 
         ttk.Label(top, text="封面圖").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        self.covers = tk.StringVar(value=paths.COVERS())
+        self.covers = tk.StringVar(value="")
         ttk.Entry(top, textvariable=self.covers).grid(row=1, column=1, sticky="ew", padx=6, pady=(6, 0))
         ttk.Button(top, text="資料夾…", command=self._pick_covers).grid(row=1, column=2, pady=(6, 0))
         ttk.Button(top, text="單張圖…", command=self._pick_cover_file).grid(row=1, column=3, padx=(4, 0), pady=(6, 0))
+        ttk.Button(top, text="自動", command=lambda: self.covers.set("")).grid(row=1, column=4, padx=(4, 0), pady=(6, 0))
+        ttk.Label(top, text="留空=自動:同名圖片 → 專輯資料夾的圖片 → 音檔內嵌封面 → 內建預設",
+                  foreground="#666").grid(row=2, column=1, columnspan=4, sticky="w", padx=6)
         top.columnconfigure(1, weight=1)
 
         opts = ttk.LabelFrame(self.root, text="選項")
@@ -67,9 +71,9 @@ class App:
                      values=[".mp3", ".wav", ".mp3,.wav"]).grid(row=0, column=1, sticky="w")
 
         ttk.Label(opts, text="MKV 音訊").grid(row=0, column=2, sticky="w", padx=(20, 8))
-        self.acodec = tk.StringVar(value="copy")
+        self.acodec = tk.StringVar(value="auto")
         ttk.Combobox(opts, textvariable=self.acodec, width=14, state="readonly",
-                     values=["copy", "opus", "flac"]).grid(row=0, column=3, sticky="w")
+                     values=["auto", "copy", "opus", "flac"]).grid(row=0, column=3, sticky="w")
 
         ttk.Label(opts, text="運算裝置").grid(row=0, column=4, sticky="w", padx=(20, 8))
         self.device = tk.StringVar(value="cuda")
@@ -119,7 +123,7 @@ class App:
 
     def _pick_cover_file(self):
         f = filedialog.askopenfilename(title="選擇封面圖(所有檔案都用這張)",
-                                       filetypes=[("圖片", "*.jpg *.jpeg *.png")])
+                                       filetypes=[("圖片", "*.jpg *.jpeg *.png *.webp *.bmp")])
         if f:
             self.covers.set(os.path.normpath(f))
 
@@ -212,14 +216,16 @@ class App:
             messagebox.showwarning(APP, "請先在「音檔資料夾」選擇放有 MKV 的資料夾")
             return
         cover = self.covers.get().strip() or None
-        if not media.pick_cover(cover):
-            messagebox.showwarning(APP, "「封面圖」找不到 jpg / png 圖片")
+        problem = media.CoverPicker(cover).validate()
+        if problem:
+            messagebox.showwarning(APP, f"「封面圖」{problem}")
             return
         n = len(pipeline.find_mkvs(folder))
         if not n:
             messagebox.showwarning(APP, "這個資料夾(含子資料夾)裡沒有 MKV")
             return
-        how = "全部使用這張圖" if os.path.isfile(cover) else "每個檔案從資料夾隨機選一張"
+        how = ("自動選擇(專輯資料夾的圖片優先)" if cover is None else
+               "全部使用這張圖" if os.path.isfile(cover) else "每張專輯從資料夾隨機選一張")
         if not messagebox.askokcancel(APP, f"將更換 {n} 個 MKV 的封面({how})。\n"
                                            f"字幕、音訊、字型不會變動。繼續?"):
             return
@@ -239,6 +245,22 @@ class App:
             self.log("\n發生未預期的錯誤:")
             self.log(traceback.format_exc())
             self.q.put(("done", None))
+
+    def _on_close(self):
+        """Closing mid-run must not leave llama-server holding the GPU: the
+        worker is a daemon thread, so its own cleanup never runs once the
+        window is gone."""
+        if self.worker and self.worker.is_alive():
+            if not messagebox.askokcancel(
+                    APP, "還在處理中。現在關閉會中斷目前的檔案(已完成的檔案保留)。\n確定關閉?"):
+                return
+            self.stop_flag.set()
+        try:
+            from . import translate
+            translate.stop_server()
+        except Exception:
+            pass
+        self.root.destroy()
 
     def _stop(self):
         self.stop_flag.set()

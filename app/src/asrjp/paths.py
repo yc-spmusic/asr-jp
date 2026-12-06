@@ -17,6 +17,10 @@ def app_dir() -> str:
     """
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
+    if os.environ.get("ASRJP_PAYLOAD"):
+        # from source, point at a built dist folder instead of keeping a
+        # second 9 GB copy of the models
+        return os.environ["ASRJP_PAYLOAD"]
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     payload = os.path.join(root, "payload")
     return payload if os.path.isdir(payload) else root

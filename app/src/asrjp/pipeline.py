@@ -22,7 +22,7 @@ def find_folders(root, exts):
 
 
 def run(root, exts=(".mp3",), device="cuda", make_mkv=True, tidy=True,
-        acodec="copy", cover_dir=None, log=print, progress=None, should_stop=None):
+        acodec="auto", cover_dir=None, log=print, progress=None, should_stop=None):
     """Returns a summary dict. `log` receives progress lines; `should_stop`
     is polled between files so the GUI can cancel.
 
@@ -32,6 +32,9 @@ def run(root, exts=(".mp3",), device="cuda", make_mkv=True, tidy=True,
     progress = progress or (lambda *a, **k: None)
     exts = tuple(e.lower() for e in exts)
     progress(0, 0, "搜尋音檔…")
+    stale = media.cleanup_stale(root)
+    if stale:
+        log(f"清掉上次中斷留下的暫存 {stale} 項")
     folders = find_folders(root, exts)
     files = [os.path.join(d, f) for d in folders
              for f in sorted(os.listdir(d)) if f.lower().endswith(exts)]
@@ -104,46 +107,57 @@ def run(root, exts=(".mp3",), device="cuda", make_mkv=True, tidy=True,
 
     # ---- stage 3: font + package ----
     log("\n=== 字型與封裝 ===")
+    picker = media.CoverPicker(cover_dir, root=root, log=log)
+    problem = picker.validate()
+    if problem:
+        log(f"封面設定有問題,略過封裝:{problem}")
+        return done
     font = os.path.join(root, "_SubFont.ttf")
+    fontname = "SubFont"
     progress(0, 0, "產生字型…")
     try:
-        media.build_font([root], font, log=log)
+        media.build_font([root], font, name=fontname, log=log)
     except Exception as e:
-        log(f"字型產生失敗,改用內建完整字型: {e}")
         font = paths.FONTS("NotoSansTC-VF.ttf")
+        fontname = media.font_family(font)      # the style must name the font it ships with
+        log(f"字型產生失敗,改用內建完整字型 {fontname}: {e}")
 
-    for i, f in enumerate(files, 1):
-        if should_stop and should_stop():
-            done["stopped"] = True
-            return done
-        out = os.path.splitext(f)[0] + ".mkv"
-        if os.path.exists(out):
+    try:
+        for i, f in enumerate(files, 1):
+            if should_stop and should_stop():
+                done["stopped"] = True
+                return done
+            out = os.path.splitext(f)[0] + ".mkv"
+            if os.path.exists(out):
+                progress(i, len(files), "封裝", 1, 1)
+                continue
+            progress(i, len(files), "封裝")
+            try:
+                cover, src = picker.pick(f)
+                if not cover:
+                    raise RuntimeError("找不到可用的封面圖")
+                size = media.build_mkv(f, cover, font, out, acodec=acodec,
+                                       fontname=fontname, log=log)
+                if size:
+                    done["mkv"] += 1
+                    log(f"[{i}/{len(files)}] {os.path.basename(out)}  {size/1048576:.1f} MB"
+                        f"  ({src})")
+            except Exception as e:
+                log(f"  封裝失敗 {os.path.basename(f)}: {e}")
+                done["failed"].append((f, "封裝", str(e)))
             progress(i, len(files), "封裝", 1, 1)
-            continue
-        progress(i, len(files), "封裝")
-        cover = media.pick_cover(cover_dir)
-        if not cover:
-            log("找不到封面圖,略過封裝")
-            break
-        try:
-            size = media.build_mkv(f, cover, font, out, acodec=acodec, log=log)
-            if size:
-                done["mkv"] += 1
-                log(f"[{i}/{len(files)}] {os.path.basename(out)}  {size/1048576:.1f} MB")
-        except Exception as e:
-            log(f"  封裝失敗 {os.path.basename(f)}: {e}")
-            done["failed"].append((f, "封裝", str(e)))
-        progress(i, len(files), "封裝", 1, 1)
 
-    if tidy:
-        log("\n=== 整理 ===")
-        progress(0, 0, "整理目錄…")
-        media.reorganize(root, log=log)
-    if os.path.exists(font) and os.path.dirname(font) == root:
-        try:
-            os.remove(font)
-        except OSError:
-            pass
+        if tidy:
+            log("\n=== 整理 ===")
+            progress(0, 0, "整理目錄…")
+            media.reorganize(root, log=log)
+    finally:
+        picker.close()
+        if os.path.dirname(font) == root and os.path.exists(font):
+            try:
+                os.remove(font)
+            except OSError:
+                pass
 
     return done
 
@@ -165,25 +179,32 @@ def recover(root, cover_dir=None, log=print, progress=None, should_stop=None):
     if not files:
         log("找不到 MKV")
         return done
-    if not media.pick_cover(cover_dir):
-        log("找不到封面圖")
+    picker = media.CoverPicker(cover_dir, root=root, log=log)
+    problem = picker.validate()
+    if problem:
+        log(f"封面設定有問題:{problem}")
         return done
     log(f"{len(files)} 個 MKV,開始更換封面")
-    for i, f in enumerate(files, 1):
-        if should_stop and should_stop():
-            done["stopped"] = True
-            return done
-        if progress:
-            progress(i, len(files), "更換封面")
-        cover = media.pick_cover(cover_dir)
-        try:
-            size = media.replace_cover(f, cover)
-            done["cover"] += 1
-            log(f"[{i}/{len(files)}] {os.path.relpath(f, root)}  ← {os.path.basename(cover)}"
-                f"  {size/1048576:.1f} MB")
-        except Exception as e:
-            log(f"[{i}/{len(files)}] {os.path.relpath(f, root)}  失敗: {e}")
-            done["failed"].append((f, "封面", str(e)))
-        if progress:
-            progress(i, len(files), "更換封面", 1, 1)
+    try:
+        for i, f in enumerate(files, 1):
+            if should_stop and should_stop():
+                done["stopped"] = True
+                return done
+            if progress:
+                progress(i, len(files), "更換封面")
+            try:
+                cover, src = picker.pick(f)
+                if not cover:
+                    raise RuntimeError("找不到可用的封面圖")
+                size = media.replace_cover(f, cover)
+                done["cover"] += 1
+                log(f"[{i}/{len(files)}] {os.path.relpath(f, root)}  ← {os.path.basename(cover)}"
+                    f" ({src})  {size/1048576:.1f} MB")
+            except Exception as e:
+                log(f"[{i}/{len(files)}] {os.path.relpath(f, root)}  失敗: {e}")
+                done["failed"].append((f, "封面", str(e)))
+            if progress:
+                progress(i, len(files), "更換封面", 1, 1)
+    finally:
+        picker.close()
     return done

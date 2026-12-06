@@ -11,7 +11,8 @@ import time
 
 from . import paths
 from .energyseg import segment
-from .subs import (ONOMA_PREFIX, NUMERAL, metrics, write_srt, write_lrc)
+from .subs import (ONOMA_PREFIX, NUMERAL, count_positions, drop_hallucinations,
+                   metrics, write_srt, write_lrc)
 
 SR = 16000
 SHIFT = 0.220        # cancels the systematic onset offset the 200 ms pad introduces
@@ -65,18 +66,17 @@ def transcribe(audio_path, out_dir, device="cuda", log=print, step=None):
         step(0, 0, "載入轉寫模型")
     asr, _ = load_models(device, need_onset=False, log=log)
     t0 = time.time()
+    # One clip at a time on purpose: every clip is padded to Whisper's 30 s
+    # window, so the encoder is ~95% of the cost and already saturates the GPU.
+    # Batching clips gave identical text and no speed-up on a GTX 1660 Ti
+    # (37.5 s vs 36.8 s for 37 clips), so it was not kept.
     raw = []
     for j, r in enumerate(regions, 1):
         step(j - 1, len(regions), "段落")
         clip = audio[r["start"]:r["end"]]
         if len(clip) < SR * 0.15:
             continue
-        segs, _i = asr.transcribe(
-            clip, language="ja", beam_size=5, vad_filter=False,
-            without_timestamps=True, condition_on_previous_text=False,
-            temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
-            compression_ratio_threshold=2.4)
-        text = "".join(x.text for x in segs).strip()
+        text = _transcribe_one(asr, clip)
         if text:
             raw.append((r["start"], r["end"], text))
 
@@ -86,6 +86,7 @@ def transcribe(audio_path, out_dir, device="cuda", log=print, step=None):
     raw.sort(key=lambda x: x[0])
 
     segments = [(s / SR + SHIFT, e / SR + SHIFT, t) for s, e, t in raw]
+    segments, dropped = drop_hallucinations(segments)
     el = time.time() - t0
 
     write_srt(segments, srt_p)
@@ -93,11 +94,22 @@ def transcribe(audio_path, out_dir, device="cuda", log=print, step=None):
 
     m = metrics(segments, dur)
     m.update(minutes=dur / 60, elapsed=el / 60, rtf=dur / el if el else 0,
-             onset_splits=onset_splits, countdown_splits=countdown_splits)
+             onset_splits=onset_splits, countdown_splits=countdown_splits,
+             dropped=dropped)
     log(f"  {m['minutes']:.1f}分 / {m['elapsed']:.1f}分 (x{m['rtf']:.1f}) | "
         f"{m['cues']} 條 | 覆蓋 {m['coverage']}% | 切點 {onset_splits} | "
-        f"倒數 {countdown_splits} | 超長 {m['over_12s']} | 幻聽 {m['hallucinations']}")
+        f"倒數 {countdown_splits} | 超長 {m['over_12s']} | "
+        f"幻聽 刪除 {dropped}、待確認 {m['hallucinations']}")
     return m
+
+
+def _transcribe_one(model, clip):
+    segs, _i = model.transcribe(
+        clip, language="ja", beam_size=5, vad_filter=False,
+        without_timestamps=True, condition_on_previous_text=False,
+        temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+        compression_ratio_threshold=2.4)
+    return "".join(x.text for x in segs).strip()
 
 
 def _onset_model(device, log):
@@ -112,7 +124,7 @@ def _words(model, clip, only_numerals=False):
     segs, _ = model.transcribe(clip, language="ja", beam_size=5, vad_filter=False,
                                word_timestamps=True, condition_on_previous_text=False)
     ws = [w for s in segs for w in (s.words or [])]
-    return [w for w in ws if NUMERAL.search(w.word)] if only_numerals else ws
+    return [w for w in ws if count_positions(w.word.strip())] if only_numerals else ws
 
 
 def _split_onsets(audio, raw, device, log):
@@ -147,14 +159,14 @@ def _split_onsets(audio, raw, device, log):
 def _split_countdowns(audio, raw, device, log):
     """One number per cue, timed to when it is spoken."""
     idx = [i for i, (s, e, t) in enumerate(raw)
-           if len(NUMERAL.findall(t)) >= 3 and (e - s) / SR > 1.5]
+           if len(count_positions(t)) >= 3 and (e - s) / SR > 1.5]
     if not idx:
         return 0
     model = _onset_model(device, log)
     added, drop, n = [], set(), 0
     for i in idx:
         s, e, t = raw[i]
-        pos = [m.start() for m in NUMERAL.finditer(t)]
+        pos = count_positions(t)
         chunks = [t[a:b].strip() for a, b in zip(pos, pos[1:] + [len(t)])]
         if pos and pos[0] > 0:
             chunks[0] = t[:pos[0]].strip() + chunks[0]

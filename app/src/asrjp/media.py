@@ -8,6 +8,7 @@ that travels with the file as a Matroska attachment.
 """
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -106,6 +107,46 @@ def build_font(roots, out_path, name="SubFont", log=print):
     return out_path
 
 
+def font_family(path):
+    """The family name a subtitle style must use to select this font."""
+    from fontTools.ttLib import TTFont
+    f = TTFont(path, fontNumber=0, lazy=True)
+    try:
+        for nid in (16, 1):                     # typographic family first
+            rec = f["name"].getName(nid, 3, 1, 0x409) or f["name"].getName(nid, 1, 0, 0)
+            if rec:
+                return rec.toUnicode()
+    finally:
+        f.close()
+    raise RuntimeError(f"讀不到字型名稱:{path}")
+
+
+def cleanup_stale(root):
+    """Remove work folders a killed run left behind (mkv_xxxxxxxx, cover_xxxxxxxx
+    beside the audio, and _SubFont.ttf at the root). Only folders whose name
+    matches the generated pattern and that hold nothing but our own temp files
+    are touched."""
+    removed = 0
+    for d, dirs, names in os.walk(root):
+        for x in list(dirs):
+            if not _TMP_DIR.match(x):
+                continue
+            p = os.path.join(d, x)
+            inside = [n for _, _, ns in os.walk(p) for n in ns]
+            if all(re.fullmatch(r"t\d+\.ass|out\.mkv|a\d+", n) for n in inside):
+                shutil.rmtree(p, ignore_errors=True)
+                dirs.remove(x)
+                removed += 1
+    font = os.path.join(root, "_SubFont.ttf")
+    if os.path.isfile(font):
+        try:
+            os.remove(font)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 # -------------------------------------------------------------------- mkv ----
 
 TRACKS = [(".zh.srt", "zho", "繁體中文"),
@@ -113,7 +154,15 @@ TRACKS = [(".zh.srt", "zho", "繁體中文"),
           (".srt", "jpn", "日本語")]
 
 
-def build_mkv(audio, cover, font, out_path, acodec="copy", fps=10,
+def resolve_acodec(audio, acodec):
+    """"auto": uncompressed PCM is encoded to Opus (a 27-minute WAV would
+    otherwise make a 600 MB MKV); anything already compressed is copied."""
+    if acodec != "auto":
+        return acodec
+    return "opus" if audio.lower().endswith((".wav", ".aif", ".aiff")) else "copy"
+
+
+def build_mkv(audio, cover, font, out_path, acodec="auto", fps=10,
               fontname="SubFont", fontsize=42, log=print):
     base = os.path.splitext(audio)[0]
     subs = [(base + suf, lang, title) for suf, lang, title in TRACKS
@@ -139,6 +188,7 @@ def build_mkv(audio, cover, font, out_path, acodec="copy", fps=10,
         cmd += ["-map", "0:v", "-map", "1:a"] + \
                sum([["-map", str(2 + i)] for i in range(len(ass))], [])
         cmd += _picture_codec(fps) + ["-c:s", "copy"]
+        acodec = resolve_acodec(audio, acodec)
         cmd += ["-c:a", "copy"] if acodec == "copy" else \
                ["-c:a", "libopus", "-b:a", "128k"] if acodec == "opus" else ["-c:a", "flac"]
         cmd += ["-attach", font,
@@ -181,8 +231,10 @@ def _picture_input(cover, dur, fps):
 
 
 def _picture_codec(fps):
-    # cap at 1000 px and force even dimensions, which yuv420p requires
-    return ["-vf", "scale='trunc(min(iw,1000)/2)*2':-2",
+    # cap the longer side at 1000 px (a tall poster is capped too, not just a
+    # wide one) and force even dimensions, which yuv420p requires
+    return ["-vf", "scale=w='min(1000,iw)':h='min(1000,ih)':force_original_aspect_ratio=decrease,"
+                   "scale='trunc(iw/2)*2':'trunc(ih/2)*2'",
             "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast",
             "-crf", "28", "-pix_fmt", "yuv420p", "-r", str(fps)]
 
@@ -314,16 +366,235 @@ def replace_cover(mkv, cover, fps=10):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-IMG_EXT = (".jpg", ".jpeg", ".png")
+# ----------------------------------------------------------------- covers ----
+#
+# Automatic order (no explicit choice): an image named after the track, then the
+# album's own images (its folder, its parents up to the chosen root, and image
+# subfolders such as 画像/ beside them), then the cover embedded in the audio,
+# and only then the neutral bundled default. One album always gets one picture.
+
+IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+AUDIO_EXT = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".aac")
+
+_GOOD = re.compile(r"jacket|ジャケット|cover|カバー|表紙|folder|front|main|メイン|"
+                   r"key.?visual|キービジュアル|パッケージ|package", re.I)
+_BAD = re.compile(r"差分|特典|bonus|back|裏|banner|バナー|sample|サンプル|thumb|サムネ|"
+                  r"credit|クレジット|spine|帯|obi|logo|ロゴ|icon|アイコン|qr", re.I)
+_TMP_DIR = re.compile(r"^(mkv|cover)_[a-z0-9_]{8}$")
+_FORMAT_DIR = re.compile(r"^[\W_]*(mp3|wav|flac|m4a|ogg|opus|aac|音声|音源|audio|"
+                         r"se(あり|有り|有|なし|無し|無)|bgm(あり|有り|なし|無し))\b.*$|"
+                         r".*(mp3|wav|flac)(版|ver)?[\W_]*$", re.I)
+MIN_IMG_BYTES = 15 * 1024          # smaller files are icons and logos, not covers
+
+
+def is_image(p):
+    return p.lower().endswith(IMG_EXT) and os.path.isfile(p)
+
+
+def _skip_dir(name):
+    return name == "_參考" or name.startswith(".") or bool(_TMP_DIR.match(name))
+
+
+def _images_in(d):
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    return [os.path.join(d, n) for n in names if is_image(os.path.join(d, n))]
+
+
+def _holds_audio(d):
+    for sub, dirs, names in os.walk(d):
+        dirs[:] = [x for x in dirs if not _skip_dir(x)]
+        if any(n.lower().endswith(AUDIO_EXT) for n in names):
+            return True
+    return False
+
+
+def album_images(audio_dir, root=None):
+    """Images that belong to the album holding `audio_dir`.
+
+    Looks at the folder itself, then each parent up to `root`. At every level
+    the direct subfolders count too (DLsite-style RJ/画像/ next to RJ/mp3/), but
+    a subfolder that holds audio is another album or disc and is skipped, so a
+    library root never lends one album's art to another."""
+    d = os.path.abspath(audio_dir)
+    stop = os.path.abspath(root) if root else d
+    while True:
+        found = _images_in(d)
+        try:
+            subs = sorted(x for x in os.listdir(d)
+                          if os.path.isdir(os.path.join(d, x)) and not _skip_dir(x))
+        except OSError:
+            subs = []
+        for s in subs:
+            p = os.path.join(d, s)
+            if os.path.normcase(p) == os.path.normcase(os.path.abspath(audio_dir)):
+                continue
+            if not _holds_audio(p):
+                found += _images_in(p)
+        if found:
+            return found
+        parent = os.path.dirname(d)
+        if os.path.normcase(d) == os.path.normcase(stop) or parent == d \
+                or not os.path.normcase(d).startswith(os.path.normcase(stop)):
+            return []
+        d = parent
+
+
+def _score(p):
+    name = os.path.splitext(os.path.basename(p))[0]
+    s = 0
+    if _GOOD.search(name):
+        s += 2
+    if _BAD.search(name):
+        s -= 3
+    try:
+        if os.path.getsize(p) < MIN_IMG_BYTES:
+            s -= 5
+    except OSError:
+        s -= 5
+    return s
+
+
+def best_image(imgs):
+    """Most cover-like image: named like a jacket, not a variant or bonus;
+    ties go to the larger file, then to name order."""
+    if not imgs:
+        return None
+
+    def size(p):
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+    return sorted(imgs, key=lambda p: (-_score(p), -size(p), os.path.basename(p)))[0]
+
+
+def extract_embedded(audio, out_path):
+    """Write the audio's embedded cover (ID3 APIC, FLAC/M4A picture) as PNG.
+    Returns out_path, or None when there is none."""
+    r = _run([paths.FFPROBE(), "-v", "error", "-select_streams", "v",
+              "-show_entries", "stream=index", "-of", "csv=p=0", audio])
+    if not r.stdout.strip():
+        return None
+    r = _run([paths.FFMPEG(), "-v", "error", "-y", "-i", audio, "-map", "0:v:0",
+              "-frames:v", "1", "-an", out_path])
+    if r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        return None
+    return out_path
+
+
+def source_audio(path):
+    """For an .mkv, the original audio beside it or filed under _參考."""
+    if not path.lower().endswith(".mkv"):
+        return path
+    base = os.path.splitext(os.path.basename(path))[0]
+    d = os.path.dirname(path)
+    for folder in (d, os.path.join(d, "_參考")):
+        for ext in AUDIO_EXT:
+            p = os.path.join(folder, base + ext)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+class CoverPicker:
+    """Chooses the picture for each file.
+
+    choice: None or "" for automatic; a single image to use for everything; or
+    a folder of images, from which each album gets one random pick.
+    root: the folder being processed, the upper bound for album image search.
+    """
+
+    def __init__(self, choice=None, root=None, log=print):
+        self.choice = (choice or "").strip() or None
+        self.root = root
+        self.log = log
+        self._album = {}           # audio folder -> chosen image (or None)
+        self._said = set()
+        self._tmp = None
+
+    def validate(self):
+        """Human-readable problem with an explicit choice, or None."""
+        c = self.choice
+        if c is None:
+            return None if self._default() else "內建預設封面不見了"
+        if os.path.isfile(c):
+            return None if c.lower().endswith(IMG_EXT) else f"不是支援的圖片格式:{c}"
+        if os.path.isdir(c):
+            return None if _images_in(c) else f"資料夾裡沒有圖片:{c}"
+        return f"找不到:{c}"
+
+    def _bound(self):
+        """Upper limit of the album image search. Normally the chosen folder;
+        one level higher when the chosen folder is only a format folder
+        (RJxxxx\\mp3), so RJxxxx\\画像\\ジャケット.jpg is still found. Never higher
+        than that: the folder above an album is often Downloads or a library,
+        whose loose images are not this album's."""
+        if not self.root:
+            return None
+        r = os.path.abspath(self.root)
+        if _FORMAT_DIR.match(os.path.basename(r)):
+            return os.path.dirname(r)
+        return r
+
+    @staticmethod
+    def _default():
+        return best_image(_images_in(paths.COVERS()))
+
+    def _note(self, key, msg):
+        if key not in self._said:
+            self._said.add(key)
+            self.log(msg)
+
+    def pick(self, media_path):
+        """-> (image path or None, short description of where it came from)"""
+        c = self.choice
+        if c and os.path.isfile(c):
+            return c, "指定圖片"
+        d = os.path.dirname(os.path.abspath(media_path))
+        if c and os.path.isdir(c):
+            if d not in self._album:
+                self._album[d] = random.choice(_images_in(c)) if _images_in(c) else None
+            return self._album[d], "指定資料夾"
+
+        stem = os.path.splitext(os.path.basename(media_path))[0]
+        for ext in IMG_EXT:
+            for folder in (d, os.path.join(d, "_參考")):
+                p = os.path.join(folder, stem + ext)
+                if is_image(p):
+                    return p, "同名圖片"
+
+        if d not in self._album:
+            self._album[d] = best_image(album_images(d, self._bound()))
+        if self._album[d]:
+            self._note(("album", d), f"  封面:{os.path.relpath(self._album[d], self.root or d)}")
+            return self._album[d], "專輯圖片"
+
+        audio = source_audio(media_path)
+        if audio:
+            if self._tmp is None:
+                self._tmp = tempfile.mkdtemp(prefix="asrjp_cover_")
+            out = os.path.join(self._tmp, f"{len(os.listdir(self._tmp))}.png")
+            if extract_embedded(audio, out):
+                return out, "內嵌封面"
+
+        self._note(("default", d), f"  {os.path.basename(d)}:找不到專輯圖片或內嵌封面,用內建預設封面")
+        return self._default(), "內建預設"
+
+    def close(self):
+        if self._tmp:
+            shutil.rmtree(self._tmp, ignore_errors=True)
+            self._tmp = None
 
 
 def pick_cover(folder=None):
-    """`folder` may also be a single image, which is then always used."""
-    d = folder or paths.COVERS()
-    if os.path.isfile(d):
-        return d if d.lower().endswith(IMG_EXT) else None
-    if not os.path.isdir(d):
-        return None
-    imgs = [os.path.join(d, f) for f in sorted(os.listdir(d))
-            if f.lower().endswith(IMG_EXT)]
-    return random.choice(imgs) if imgs else None
+    """Kept for callers that only need one image: explicit file, random from an
+    explicit folder, or the bundled default."""
+    if folder and os.path.isfile(folder):
+        return folder if folder.lower().endswith(IMG_EXT) else None
+    if folder:
+        imgs = _images_in(folder) if os.path.isdir(folder) else []
+        return random.choice(imgs) if imgs else None
+    return CoverPicker._default()

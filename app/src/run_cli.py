@@ -140,13 +140,17 @@ def cmd_run(args):
 def cmd_cover(args):
     from asrjp import pipeline
     print(f"資料夾: {args.folder}")
-    print(f"封面:   {args.covers or '內建 covers 資料夾'}")
+    print(f"封面:   {args.covers or '自動'}")
     result = pipeline.recover(args.folder, cover_dir=args.covers,
                               log=lambda s: print(s, flush=True))
     print(f"\n=== 完成 === MKV {result['files']} | 已換封面 {result['cover']}")
     for f, stage, err in result["failed"]:
         print(f"  [{stage}] {os.path.basename(f)}: {err[:120]}")
     return 1 if result["failed"] else 0
+
+
+COVERS_HELP = ("不給=自動(同名圖片 → 專輯資料夾的圖片 → 音檔內嵌封面 → 內建預設);"
+               "給圖片資料夾=每張專輯隨機一張;給單張圖片=全部用這張")
 
 
 def main():
@@ -159,14 +163,15 @@ def main():
     r.add_argument("folder")
     r.add_argument("--ext", default=".mp3")
     r.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
-    r.add_argument("--acodec", default="copy", choices=["copy", "opus", "flac"])
-    r.add_argument("--covers", default=None)
+    r.add_argument("--acodec", default="auto", choices=["auto", "copy", "opus", "flac"],
+                   help="auto: wav 轉 opus,其他直接複製")
+    r.add_argument("--covers", default=None, help=COVERS_HELP)
     r.add_argument("--no-mkv", action="store_true")
     r.add_argument("--no-tidy", action="store_true")
 
     c = sub.add_parser("cover", help="更換已完成 MKV 的封面(不重新轉寫或翻譯)")
     c.add_argument("folder")
-    c.add_argument("--covers", default=None, help="圖片資料夾(隨機)或單張圖片")
+    c.add_argument("--covers", default=None, help=COVERS_HELP)
 
     args = ap.parse_args()
     if args.cmd == "run":

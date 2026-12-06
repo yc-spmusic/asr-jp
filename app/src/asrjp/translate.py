@@ -5,9 +5,12 @@ deterministic mappings and a sampling model will not reproduce them identically:
 onomatopoeia (translated once per distinct form, then applied by lookup),
 numbers (verified against the source sequence), and repeated lines (memoised).
 """
+import atexit
 import os
 import re
+import socket
 import subprocess
+import tempfile
 import time
 import urllib.request
 import json
@@ -27,22 +30,111 @@ _server = None
 
 # ---------------------------------------------------------------- server ----
 
-def start_server(gpu=True, port=8080, log=print, timeout=180):
-    global _server
+def _free_port():
+    """A port nothing is listening on. A fixed 8080 collides with any other
+    local server, and the failure looked like the model itself was broken."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+_job = None
+
+
+def _tie_to_this_process(proc):
+    """Put the server in a Windows job object that is killed when this process
+    goes away for any reason - closed window, crash, Task Manager - so an
+    orphaned llama-server can never keep holding VRAM."""
+    global _job
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                wintypes.LPVOID, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class IO(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in
+                        ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                         "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class EXTENDED(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BASIC), ("IoInfo", IO),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        if _job is None:
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = EXTENDED()
+            info.BasicLimitInformation.LimitFlags = 0x2000   # KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                return
+            _job = job
+        k32.AssignProcessToJobObject(_job, wintypes.HANDLE(int(proc._handle)))
+    except Exception:
+        pass                                  # best effort; stop_server still runs
+
+
+def _tail(path, n=600):
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - n))
+            return fh.read().decode("utf-8", "replace").strip().splitlines()[-3:]
+    except OSError:
+        return []
+
+
+_errlog = None
+
+
+def start_server(gpu=True, port=None, log=print, timeout=180, parallel=1, ctx=4096):
+    """`parallel` slots share the KV cache, so the context is sized ctx per slot."""
+    global _server, _errlog
     stop_server()
+    port = port or _free_port()
     gguf = paths.GGUF()
-    args = [paths.LLAMA_SERVER(), "-m", gguf, "-c", "4096",
+    args = [paths.LLAMA_SERVER(), "-m", gguf, "-c", str(ctx * parallel),
+            "-np", str(parallel),
             "-ngl", "99" if gpu else "0", "--host", "127.0.0.1", "--port", str(port)]
     log(f"啟動翻譯伺服器({'GPU' if gpu else 'CPU'})…")
-    _server = subprocess.Popen(args, env=paths.prepare_env(),
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    fd, _errlog = tempfile.mkstemp(prefix="asrjp_llama_", suffix=".log")
+    err = os.fdopen(fd, "wb")
+    try:
+        _server = subprocess.Popen(args, env=paths.prepare_env(),
+                                   stdout=subprocess.DEVNULL, stderr=err,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    finally:
+        err.close()
+    _tie_to_this_process(_server)
     url = f"http://127.0.0.1:{port}/health"
     deadline = time.time() + timeout
     while time.time() < deadline:
-        time.sleep(2)
+        time.sleep(1)
         if _server.poll() is not None:
-            raise RuntimeError("翻譯伺服器啟動後隨即結束")
+            why = " / ".join(_tail(_errlog)) or f"結束代碼 {_server.returncode}"
+            stop_server()
+            raise RuntimeError(f"翻譯伺服器啟動後隨即結束:{why}")
         try:
             with urllib.request.urlopen(url, timeout=3) as r:
                 if json.loads(r.read()).get("status") == "ok":
@@ -55,7 +147,7 @@ def start_server(gpu=True, port=8080, log=print, timeout=180):
 
 
 def stop_server():
-    global _server
+    global _server, _errlog
     if _server and _server.poll() is None:
         _server.terminate()
         try:
@@ -63,6 +155,15 @@ def stop_server():
         except subprocess.TimeoutExpired:
             _server.kill()
     _server = None
+    if _errlog:
+        try:
+            os.remove(_errlog)
+        except OSError:
+            pass
+        _errlog = None
+
+
+atexit.register(stop_server)
 
 
 # ----------------------------------------------------------------- prompt ----

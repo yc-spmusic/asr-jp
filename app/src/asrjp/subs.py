@@ -9,11 +9,45 @@ ONOMA_CH = r"ぁ-んァ-ヴー…♡♥、。！？!?\s゙゚"
 ONOMA_FULL = re.compile(rf"^[{ONOMA_CH}]+$")
 ONOMA_PREFIX = re.compile(rf"^([{ONOMA_CH}]{{1,12}}?)(?=[一-鿿0-9])")
 NUMERAL = re.compile(r"[0-9０-９一二三四五六七八九十]")
+_NUM_RUN = re.compile(r"[0-9０-９]+|[〇零一二三四五六七八九十百]+")
+_IDEOGRAPH = re.compile(r"[一-鿿々]")
+
+
+def count_positions(t):
+    """Start offsets of the numbers spoken in `t`, for countdown splitting.
+
+    A run of kanji numerals touching another ideograph is part of a word
+    (一緒, 二人, 一番, 十分, 三日), not a count, so it is left out; a run such as
+    十二 counts once."""
+    out = []
+    for m in _NUM_RUN.finditer(t):
+        a, b = m.start(), m.end()
+        if not m.group(0)[0].isdigit():
+            prev = t[a - 1] if a else ""
+            nxt = t[b] if b < len(t) else ""
+            if _IDEOGRAPH.match(prev) or _IDEOGRAPH.match(nxt):
+                continue
+        out.append(a)
+    return out
 
 HALLUCINATIONS = [
     "ご視聴ありがとうございました", "ご清聴ありがとうございました",
     "チャンネル登録", "高評価", "Thanks for watching", "Amara.org",
 ]
+# Removed when a cue is nothing but one of these: video-site boilerplate Whisper
+# invents over silence and noise. ご清聴ありがとうございました is left in - an
+# audio drama can genuinely end with it - and is only counted.
+# matched after _PUNCT has removed spaces and punctuation
+_DROP = re.compile(r"^(ご視聴ありがとうございました|チャンネル登録(よろしくお願いします|お願いします)?|"
+                   r"高評価(よろしくお願いします|お願いします)?|thanksforwatching|"
+                   r".{0,20}amaraorg.{0,20})$", re.I)
+_PUNCT = re.compile(r"[\s、。,.!！?？…・「」『』()（）♪〜~-]+")
+
+
+def drop_hallucinations(segments):
+    """-> (kept segments, removed count)"""
+    kept = [s for s in segments if not _DROP.match(_PUNCT.sub("", s[2]) or "")]
+    return kept, len(segments) - len(kept)
 
 
 def srt_ts(sec: float) -> str:
