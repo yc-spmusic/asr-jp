@@ -1,0 +1,12 @@
+{
+  "files": {
+    "README.md": "5cbce88a3f326936f887d2bcfe71bf752ecfaa11f59bca7bfd62061915c122af",
+    "hide-scan.mjs": "026e4b7c850c009d43a61d9563a736cc8041735363d885242b868add9730cb8c",
+    "mirror-check.mjs": "b0bfcee1ea54d51a525542c55762fc5b42122a5988e0b6e874abd5da097e79d9",
+    "policy.md": "ca3c499aee0df94e4b17b45fbaf70c6b1a4924dfd0740afe2595e39634cb16e0",
+    "workflows/code.md": "dde6585e2d102450fdbbf449aacb37bfe31eb8c34c1bce938c2151fc7a400286",
+    "workflows/operations.md": "5a15084440710a933cf4c005105d848331265ba2584f67264a2a78b6ab6a35e0"
+  },
+  "sourceCommit": "b3692a9bbf56bb023376c4157428b5b351a2540d",
+  "sourceRepo": "Story-Path-Music/agent-scripts"
+}

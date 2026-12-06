@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "name": "asr-jp",
+  "domain": "asr-jp",
+  "repo": "Story-Path-Music/asr-jp",
+  "summary": "日語音聲轉繁中字幕與 MKV 封裝工具（GUI 可攜版與命令列）；模型與執行環境在 E:\\_tools\\asr-jp",
+  "entry": [
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
+  "status": [],
+  "check": [],
+  "drift": [],
+  "systems": [
+    {
+      "id": "asr-jp",
+      "zone": "local",
+      "role": "tool",
+      "name": "asr-jp",
+      "users": [],
+      "repo": "Story-Path-Music/asr-jp",
+      "domain": "asr-jp",
+      "deps": []
+    }
+  ]
+}
