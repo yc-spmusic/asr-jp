@@ -119,16 +119,20 @@ def cmd_run(args):
     print(f"資料夾: {args.folder}")
     print(f"裝置:   {device}")
     t0 = time.time()
-    result = pipeline.run(
-        root=args.folder,
-        exts=tuple(args.ext.split(",")),
-        device=device,
-        make_mkv=not args.no_mkv,
-        tidy=not args.no_tidy,
-        acodec=args.acodec,
-        cover_dir=args.covers,
-        log=lambda s: print(s, flush=True),
-    )
+    try:
+        result = pipeline.run(
+            root=args.folder,
+            exts=tuple(args.ext.split(",")),
+            device=device,
+            make_mkv=not args.no_mkv,
+            tidy=not args.no_tidy,
+            acodec=args.acodec,
+            cover_dir=args.covers,
+            log=lambda s: print(s, flush=True),
+        )
+    except pipeline.Busy as e:
+        print(e)
+        return 2
     print(f"\n=== 完成,耗時 {(time.time()-t0)/60:.1f} 分 ===")
     print(f"  音檔 {result['files']} | 轉寫 {result['transcribed']} | "
           f"翻譯 {result['translated']} | MKV {result['mkv']}")

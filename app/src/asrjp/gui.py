@@ -275,6 +275,9 @@ class App:
                 should_stop=self.stop_flag.is_set,
                 **opts)
             self.q.put(("done", result))
+        except pipeline.Busy as e:
+            self.log(str(e))
+            self.q.put(("done", None))
         except Exception:
             self.log("\n發生未預期的錯誤:")
             self.log(traceback.format_exc())

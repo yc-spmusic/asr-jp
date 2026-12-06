@@ -4,6 +4,7 @@ Stages are chained inside one process: the 6 GB-class GPU cannot hold the
 transcription and translation models at once, so they are loaded and released
 in sequence rather than run in parallel.
 """
+import contextlib
 import os
 
 from . import paths, asr, translate, media
@@ -21,8 +22,44 @@ def find_folders(root, exts):
     return sorted(out)
 
 
-def run(root, exts=(".mp3",), device="cuda", make_mkv=True, tidy=True,
-        acodec="auto", cover_dir=None, log=print, progress=None, should_stop=None):
+class Busy(RuntimeError):
+    """Another copy is already working: two runs together exhaust GPU memory."""
+
+
+BUSY_MSG = ("另一個音聲字幕化正在處理音檔。兩個同時跑會讓顯示卡記憶體不足"
+            "(CUDA out of memory),請等它完成或先關掉它再開始。")
+
+
+@contextlib.contextmanager
+def gpu_lock():
+    """One run per machine. A named mutex, not a lock file: Windows drops it
+    when the holder exits or crashes, so a killed run never blocks the next.
+    Global namespace so a run started over SSH and one on the desktop see each other."""
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k32.CreateMutexW(None, False, r"Global\asrjp_run")
+    taken = ctypes.get_last_error() == 183          # ERROR_ALREADY_EXISTS
+    try:
+        if taken:
+            raise Busy(BUSY_MSG)
+        yield
+    finally:
+        if h:
+            k32.CloseHandle(h)
+
+
+def run(*args, **kwargs):
+    with gpu_lock():
+        return _run(*args, **kwargs)
+
+
+def _run(root, exts=(".mp3",), device="cuda", make_mkv=True, tidy=True,
+         acodec="auto", cover_dir=None, log=print, progress=None, should_stop=None):
     """Returns a summary dict. `log` receives progress lines; `should_stop`
     is polled between files so the GUI can cancel.
 

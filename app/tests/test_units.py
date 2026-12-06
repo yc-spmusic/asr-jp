@@ -221,5 +221,22 @@ class Stale(unittest.TestCase):
             shutil.rmtree(t, ignore_errors=True)
 
 
+class OneRunAtATime(unittest.TestCase):
+    def test_second_run_is_refused_and_lock_frees(self):
+        from asrjp import pipeline
+        with pipeline.gpu_lock():
+            with self.assertRaises(pipeline.Busy):
+                with pipeline.gpu_lock():
+                    pass
+        with pipeline.gpu_lock():      # released once the first run ends
+            pass
+
+    def test_refused_before_touching_files(self):
+        from asrjp import pipeline
+        with tempfile.TemporaryDirectory() as d, pipeline.gpu_lock():
+            with self.assertRaises(pipeline.Busy):
+                pipeline.run(d, log=lambda *_: None)
+
+
 if __name__ == "__main__":
     unittest.main()
