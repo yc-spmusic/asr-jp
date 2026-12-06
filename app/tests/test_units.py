@@ -205,6 +205,7 @@ class Covers(unittest.TestCase):
         w, h = map(int, r.stdout.strip().split(","))
         self.assertLessEqual(max(w, h), 1000)
         self.assertEqual((w % 2, h % 2), (0, 0))
+        self.assertGreaterEqual(w / h, 4 / 3 - 0.01)   # padded: subtitles are wrapped for 4:3
 
     def test_webp_cover_is_accepted(self):
         img(self.p("H", "cover.webp"))
@@ -234,6 +235,61 @@ class Stale(unittest.TestCase):
             self.assertTrue(os.path.isdir(os.path.join(t, "album", "cover_zz99yy88")))
         finally:
             shutil.rmtree(t, ignore_errors=True)
+
+
+class SubtitleWrap(unittest.TestCase):
+    def test_long_japanese_line_is_split_at_punctuation(self):
+        t = "冗談…もうぷりっぷりのゼリーみたいなザーメン漏らしたくて堪らないんだよね、ほら、早く言いなよ"
+        parts = subs.wrap_line(t)
+        self.assertGreater(len(parts), 1)
+        self.assertEqual("".join(parts), t)
+        self.assertTrue(all(sum(subs._cells(c) for c in x) <= subs.WRAP_EM for x in parts))
+        for a, b in zip(parts, parts[1:]):     # never 漏|らし
+            self.assertFalse(subs._script(a[-1]) == "c" and subs._script(b[0]) == "h", parts)
+        self.assertEqual(parts[0], "冗談…もうぷりっぷりのゼリーみたいなザーメン", parts)
+
+    def test_short_line_and_ascii_words_are_kept(self):
+        self.assertEqual(subs.wrap_line("いいよ"), ["いいよ"])
+        t = "count 12345678901234567890 and then some more words to go past the limit here ok"
+        parts = subs.wrap_line(t)
+        self.assertGreater(len(parts), 1)
+        self.assertEqual(" ".join(parts), t)            # broken only at the spaces
+
+    def test_ass_events_carry_the_breaks(self):
+        with tempfile.TemporaryDirectory() as d:
+            srt, ass = os.path.join(d, "a.srt"), os.path.join(d, "a.ass")
+            with open(srt, "w", encoding="utf-8") as f:
+                f.write("1\n00:00:01,000 --> 00:00:02,000\n" + "あ" * 40 + "\n" + "い" * 5 + "\n\n")
+            subs.srt_to_ass(srt, ass)
+            with open(ass, encoding="utf-8") as f:
+                body = f.read()
+            ev = [x for x in body.splitlines() if x.startswith("Dialogue")][0]
+            self.assertEqual(ev.count(r"\N"), 2)     # 40 chars -> 2 pieces, plus the original break
+            self.assertIn(",3,7,0,", body)          # boxed style
+
+
+@unittest.skipUnless(os.name == "nt", "Windows ACLs")
+class OutputPermissions(unittest.TestCase):
+    def test_scratch_files_inherit_the_folder_permissions(self):
+        # every entry inherited "(I)": moved into place, the MKV opens for the
+        # user even when made from an elevated (SSH administrator) session
+        # a plain folder, like a user's album folder (TemporaryDirectory is itself owner-only)
+        parent = os.path.join(tempfile.gettempdir(), "asrjp_acl_%d" % os.getpid())
+        os.mkdir(parent)
+        self.addCleanup(shutil.rmtree, parent, True)
+        d = media._work_dir("mkv_", parent)
+        self.assertTrue(media._TMP_DIR.match(os.path.basename(d)))
+        here = self.who_can_open(parent)
+        self.assertEqual(self.who_can_open(d), here)
+        self.assertNotEqual(self.who_can_open(tempfile.mkdtemp(dir=parent)), here)  # the old way
+
+    @staticmethod
+    def who_can_open(folder):
+        f = os.path.join(folder, "out.mkv")
+        open(f, "wb").close()
+        raw = subprocess.run(["icacls", f], stdout=subprocess.PIPE).stdout
+        lines = raw.decode("mbcs", "replace").replace(f, "").splitlines()
+        return sorted(ln.strip().split(":")[0] for ln in lines if ":(" in ln)
 
 
 class OneRunAtATime(unittest.TestCase):

@@ -170,7 +170,7 @@ def build_mkv(audio, cover, font, out_path, acodec="auto", fps=10,
     if not subs:
         return None
 
-    tmp = tempfile.mkdtemp(prefix="mkv_", dir=os.path.dirname(audio))
+    tmp = _work_dir("mkv_", os.path.dirname(audio))
     try:
         ass = []
         for i, (p, _, _) in enumerate(subs):
@@ -231,9 +231,14 @@ def _picture_input(cover, dur, fps):
 
 
 def _picture_codec(fps):
-    # cap the longer side at 1000 px (a tall poster is capped too, not just a
-    # wide one) and force even dimensions, which yuv420p requires
-    return ["-vf", "scale=w='min(1000,iw)':h='min(1000,ih)':force_original_aspect_ratio=decrease,"
+    # Fit inside 1000x750, then pad anything narrower than 4:3 (square jackets,
+    # tall posters) with black at the sides, and force even dimensions, which
+    # yuv420p requires. A frame never narrower than 4:3 is what lets
+    # subs.srt_to_ass wrap lines to one fixed width: libass sizes text by
+    # frame height, so on a square or tall frame the same line ran off both
+    # sides. Changing the cover later keeps the subtitles fitting.
+    return ["-vf", "scale=w='min(1000,iw)':h='min(750,ih)':force_original_aspect_ratio=decrease,"
+                   "pad=w='max(iw,ceil(ih*4/3))':h=ih:x=(ow-iw)/2:y=0:color=black,"
                    "scale='trunc(iw/2)*2':'trunc(ih/2)*2'",
             "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast",
             "-crf", "28", "-pix_fmt", "yuv420p", "-r", str(fps)]
@@ -335,7 +340,7 @@ def replace_cover(mkv, cover, fps=10):
     dur = duration(mkv)
     if not dur:
         raise RuntimeError("讀不到長度")
-    tmp = tempfile.mkdtemp(prefix="cover_", dir=os.path.dirname(mkv))
+    tmp = _work_dir("cover_", os.path.dirname(mkv))
     try:
         out_tmp = os.path.join(tmp, "out.mkv")
         cmd = [paths.FFMPEG(), "-v", "error", "-y"] + _picture_input(cover, dur, fps) + \
@@ -380,6 +385,21 @@ _GOOD = re.compile(r"jacket|ジャケット|cover|カバー|表紙|folder|front|
                    r"key.?visual|キービジュアル|パッケージ|package", re.I)
 _BAD = re.compile(r"差分|特典|bonus|back|裏|banner|バナー|sample|サンプル|thumb|サムネ|"
                   r"credit|クレジット|spine|帯|obi|logo|ロゴ|icon|アイコン|qr", re.I)
+def _work_dir(prefix, parent):
+    """A scratch folder beside the output whose files carry the parent's
+    permissions. tempfile.mkdtemp (Python 3.12.4+ on Windows) gives its folder
+    an owner-only ACL, and os.replace keeps it: an MKV made from an elevated
+    session (SSH as an administrator) was then unreadable by the user."""
+    import secrets
+    while True:
+        d = os.path.join(parent, prefix + secrets.token_hex(4))
+        try:
+            os.mkdir(d)
+            return d
+        except FileExistsError:
+            continue
+
+
 _TMP_DIR = re.compile(r"^(mkv|cover)_[a-z0-9_]{8}$")
 _FORMAT_DIR = re.compile(r"^[\W_]*(mp3|wav|flac|m4a|ogg|opus|aac|音声|音源|audio|"
                          r"se(あり|有り|有|なし|無し|無)|bgm(あり|有り|なし|無し))\b.*$|"

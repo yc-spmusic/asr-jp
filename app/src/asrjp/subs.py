@@ -1,5 +1,7 @@
 """Subtitle I/O, quality metrics, and SRT to ASS conversion."""
+import math
 import re
+import unicodedata
 from collections import Counter
 
 TS_RE = re.compile(r"(\d\d):(\d\d):(\d\d),(\d\d\d) --> (\d\d):(\d\d):(\d\d),(\d\d\d)")
@@ -107,18 +109,93 @@ YCbCr Matrix: None
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font},{size},&H00FFFFFF,&H000000FF,&H00000000,&HA0000000,0,0,0,0,100,100,0,0,1,2.5,1,2,30,30,28,1
+Style: Default,{font},{size},&H00FFFFFF,&H000000FF,&H30000000,&HFF000000,0,0,0,0,100,100,0,0,3,7,0,2,30,30,28,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
 
+# Japanese and Chinese have no spaces and libass wraps only at spaces, so a
+# long line ran off both edges. Lines are broken here instead. Budget: PlayResX
+# 1000 minus margins and box padding, over a full-width glyph of ~0.69 x font
+# size (measured: 30 CJK characters at size 42 span 860 units), with headroom.
+# media._picture_codec keeps every frame at least 4:3, so this holds for any cover.
+WRAP_EM = 29
+_BREAK_AFTER = set("、。，,．.！？!?…‥♡♥～〜」』）)・ ")
+
+
+def _script(ch):
+    if "぀" <= ch <= "ゟ":
+        return "h"
+    if "゠" <= ch <= "ヿ" or ch == "ー":
+        return "k"
+    if "一" <= ch <= "鿿" or ch == "々":
+        return "c"
+    return "o"
+
+
+def _break_cost(prev, nxt):
+    """Lower is better. No dictionary, so word edges are guessed from the
+    script changing: after punctuation is best, then before a katakana or
+    kanji word; never between a kanji and the kana that inflect it (漏|らし)."""
+    if prev in _BREAK_AFTER:
+        return -6
+    a, b = _script(prev), _script(nxt)
+    if a == "c" and b == "h":
+        return 6
+    if a != b and b in "kc":
+        return -2
+    return 0
+
+
+def _cells(ch):
+    return 1.0 if unicodedata.east_asian_width(ch) in "WF" else 0.55
+
+
+def wrap_line(text, limit=WRAP_EM):
+    """Split `text` into balanced pieces no wider than `limit` full-width
+    characters, preferring a break just after punctuation."""
+    w = [_cells(c) for c in text]
+    total = sum(w)
+    if total <= limit:
+        return [text]
+    n = math.ceil(total / limit)
+    out, start = [], 0
+    for k in range(1, n):
+        target = total * k / n
+        best, best_cost, acc = None, None, sum(w[:start])
+        for i in range(start + 1, len(text)):
+            acc += w[i - 1]
+            if acc - sum(w[:start]) > limit:
+                break
+            if text[i - 1].isascii() and text[i - 1].isalnum() and                     text[i].isascii() and text[i].isalnum():
+                continue                              # not inside a word or number
+            cost = abs(acc - target) + _break_cost(text[i - 1], text[i])
+            if best_cost is None or cost < best_cost:
+                best, best_cost = i, cost
+        if best is None:
+            break
+        out.append(text[start:best].rstrip())
+        start = best
+        while start < len(text) and text[start] == " ":
+            start += 1
+    out.append(text[start:])
+    out = [x for x in out if x]
+    if len(out) == 1:
+        return out                                    # one unbreakable word
+    return [q for x in out for q in
+            (wrap_line(x, limit) if sum(map(_cells, x)) > limit else [x])]
+
+
 def srt_to_ass(srt_path, ass_path, fontname="SubFont", fontsize=42):
     """SRT carries no font information, so a device without CJK glyphs renders
     tofu boxes. ASS names a font that can travel with the file as a Matroska
     attachment. Generated here rather than by ffmpeg, whose -c:s ass writes a
-    default style pointing at Arial."""
+    default style pointing at Arial.
+
+    BorderStyle 3 sets each line on a ~80% black box (the box is OutlineColour,
+    Outline its padding): an outline alone vanished over a busy or bright cover."""
     with open(srt_path, encoding="utf-8-sig", errors="replace") as f:
         txt = f.read()
     lines = []
@@ -130,7 +207,7 @@ def srt_to_ass(srt_path, ass_path, fontname="SubFont", fontsize=42):
         if not m:
             continue
         g = [int(x) for x in m.groups()]
-        text = (BS + "N").join(r.strip() for r in rows[2:])
+        text = (BS + "N").join(p for r in rows[2:] for p in wrap_line(r.strip()))
         text = text.replace("{", BS + "{").replace("}", BS + "}")
         lines.append(f"Dialogue: 0,{ass_ts(*g[:4])},{ass_ts(*g[4:])},Default,,0,0,0,,{text}")
     with open(ass_path, "w", encoding="utf-8", newline="\n") as f:
