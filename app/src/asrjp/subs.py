@@ -87,7 +87,8 @@ def write_lrc(segments, path):
 
 def read_srt(path):
     """-> [(timing_line, text)]"""
-    txt = open(path, encoding="utf-8-sig", errors="replace").read()
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
+        txt = f.read()
     out = []
     for block in re.split(r"\r?\n\r?\n", txt.strip()):
         rows = [x for x in re.split(r"\r?\n", block) if x.strip()]
@@ -118,7 +119,8 @@ def srt_to_ass(srt_path, ass_path, fontname="SubFont", fontsize=42):
     tofu boxes. ASS names a font that can travel with the file as a Matroska
     attachment. Generated here rather than by ffmpeg, whose -c:s ass writes a
     default style pointing at Arial."""
-    txt = open(srt_path, encoding="utf-8-sig", errors="replace").read()
+    with open(srt_path, encoding="utf-8-sig", errors="replace") as f:
+        txt = f.read()
     lines = []
     for block in re.split(r"\r?\n\r?\n", txt.strip()):
         rows = [x for x in re.split(r"\r?\n", block) if x.strip()]
