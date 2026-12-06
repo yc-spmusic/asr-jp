@@ -109,6 +109,21 @@ class Covers(unittest.TestCase):
             self.assertEqual(os.path.basename(a), "cover.png")
             self.assertEqual(a, b)
 
+    def test_dlsite_deep_route_folder_finds_main_jacket(self):
+        # real layout (2026-12): art in 本体/0-.画像集, audio three levels down
+        top = self.p("本体")
+        img(os.path.join(top, "0-.あらすじ・トラックリスト等の画像集", "01.メインジャケット.jpg"))
+        img(os.path.join(top, "0-.あらすじ・トラックリスト等の画像集", "02.キャラクター.jpg"), size="900x900")
+        img(os.path.join(top, "★豪華特典★", "豪華特典リスト!!.jpg"), size="900x900")
+        tone(os.path.join(top, "★豪華特典★", "4.追加ブースタートラック", "b.mp3"))
+        route = os.path.join(top, "1-.wav版【最高品質・SEあり・おすすめ】", "【Aルート】")
+        tone(os.path.join(route, "6-A.mp3"))
+        tone(os.path.join(route, "【EX】暴発orギブアップ用♪", "EX-1.mp3"))
+        pk = media.CoverPicker(None, root=top, log=lambda *_: None)
+        path, label = pk.pick(os.path.join(route, "6-A.mp3"))
+        self.assertEqual(os.path.basename(path), "01.メインジャケット.jpg")
+        self.assertEqual(label, "專輯圖片")
+
     def test_never_climbs_above_a_normal_chosen_folder(self):
         img(self.p("Downloads", "screenshot.png"))      # unrelated image beside the album
         tone(self.p("Downloads", "RJ3", "01.mp3"))
@@ -239,6 +254,14 @@ class OneRunAtATime(unittest.TestCase):
                     pass
         with pipeline.gpu_lock():      # released once the first run ends
             pass
+
+    def test_only_rejects_a_file_outside_the_album(self):
+        from asrjp import pipeline
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            f = os.path.join(b, "x.wav")
+            open(f, "wb").close()
+            with self.assertRaises(ValueError):
+                pipeline.run(a, only=[f], log=lambda *_: None)
 
     def test_refused_before_touching_files(self):
         from asrjp import pipeline

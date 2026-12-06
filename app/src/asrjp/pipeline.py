@@ -62,22 +62,39 @@ def run(*args, **kwargs):
 
 
 def _run(root, exts=(".mp3",), device="cuda", make_mkv=True, tidy=True,
-         acodec="auto", cover_dir=None, log=print, progress=None, should_stop=None):
+         acodec="auto", cover_dir=None, log=print, progress=None, should_stop=None,
+         only=None):
     """Returns a summary dict. `log` receives progress lines; `should_stop`
     is polled between files so the GUI can cancel.
 
     `progress(i, n, stage, j=0, m=0, unit="")`: working on file i of n, with
     j of m units of that file done. n == 0 means a wait of unknown length and
-    `stage` describes it."""
+    `stage` describes it.
+
+    `only`: process just these files. `root` is still the album folder, so
+    cover art in a sibling folder such as 画像/ is found."""
     progress = progress or (lambda *a, **k: None)
     exts = tuple(e.lower() for e in exts)
     progress(0, 0, "搜尋音檔…")
     stale = media.cleanup_stale(root)
     if stale:
         log(f"清掉上次中斷留下的暫存 {stale} 項")
-    folders = find_folders(root, exts)
-    files = [os.path.join(d, f) for d in folders
-             for f in sorted(os.listdir(d)) if f.lower().endswith(exts)]
+    if only:
+        files = [os.path.abspath(f) for f in only]
+        outside = [f for f in files if not _inside(f, root)]
+        if outside:
+            raise ValueError(f"指定的檔案不在 {root} 底下: {outside[0]}")
+        missing = [f for f in files if not os.path.isfile(f)]
+        if missing:
+            raise FileNotFoundError(f"找不到檔案: {missing[0]}")
+        folders = sorted({os.path.dirname(f) for f in files})
+        if tidy:
+            log("指定檔案時不整理目錄(其他檔案不動)")
+            tidy = False
+    else:
+        folders = find_folders(root, exts)
+        files = [os.path.join(d, f) for d in folders
+                 for f in sorted(os.listdir(d)) if f.lower().endswith(exts)]
     if not files:
         log("找不到符合的音檔")
         return {"files": 0}
@@ -200,6 +217,11 @@ def _run(root, exts=(".mp3",), device="cuda", make_mkv=True, tidy=True,
                 pass
 
     return done
+
+
+def _inside(path, root):
+    root = os.path.abspath(root)
+    return os.path.commonpath([os.path.abspath(path), root]) == root
 
 
 def find_mkvs(root):

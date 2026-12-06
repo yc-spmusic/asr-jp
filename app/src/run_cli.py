@@ -128,9 +128,10 @@ def cmd_run(args):
             tidy=not args.no_tidy,
             acodec=args.acodec,
             cover_dir=args.covers,
+            only=args.only or None,
             log=lambda s: print(s, flush=True),
         )
-    except pipeline.Busy as e:
+    except (pipeline.Busy, ValueError, FileNotFoundError) as e:
         print(e)
         return 2
     print(f"\n=== 完成,耗時 {(time.time()-t0)/60:.1f} 分 ===")
@@ -172,6 +173,8 @@ def main():
     r.add_argument("--covers", default=None, help=COVERS_HELP)
     r.add_argument("--no-mkv", action="store_true")
     r.add_argument("--no-tidy", action="store_true")
+    r.add_argument("--only", action="append", metavar="FILE",
+                   help="只處理這個檔案(可重複);folder 仍給作品最上層,封面才找得到")
 
     c = sub.add_parser("cover", help="更換已完成 MKV 的封面(不重新轉寫或翻譯)")
     c.add_argument("folder")
