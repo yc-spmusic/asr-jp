@@ -222,6 +222,15 @@ class Stale(unittest.TestCase):
 
 
 class OneRunAtATime(unittest.TestCase):
+    def setUp(self):
+        from asrjp import pipeline       # own name: a real run may hold the default one
+        self.saved = pipeline.LOCK_NAME
+        pipeline.LOCK_NAME = r"Global\asrjp_test_%d" % os.getpid()
+
+    def tearDown(self):
+        from asrjp import pipeline
+        pipeline.LOCK_NAME = self.saved
+
     def test_second_run_is_refused_and_lock_frees(self):
         from asrjp import pipeline
         with pipeline.gpu_lock():
@@ -236,6 +245,81 @@ class OneRunAtATime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, pipeline.gpu_lock():
             with self.assertRaises(pipeline.Busy):
                 pipeline.run(d, log=lambda *_: None)
+
+
+class LowVram(unittest.TestCase):
+    """The two Whisper models must never be forced onto a small GPU together."""
+
+    def setUp(self):
+        from asrjp import asr
+        self.asr = asr
+        self.saved = (asr._load, asr._low_vram, asr._asr, asr._onset)
+        self.loaded = []
+
+    def tearDown(self):
+        a = self.asr
+        a._load, a._low_vram, a._asr, a._onset = self.saved
+
+    def fake(self, fail_while_other_loaded=False):
+        class M:
+            class model:
+                @staticmethod
+                def unload_model():
+                    pass
+
+        def load(path, device):
+            if fail_while_other_loaded and (self.asr._asr or self.asr._onset):
+                raise RuntimeError("CUDA failed with error out of memory")
+            self.loaded.append(path)
+            return M()
+        self.asr._load = load
+
+    def test_small_gpu_takes_turns(self):
+        a = self.asr
+        self.fake()
+        a._low_vram = True
+        a._asr, a._onset = None, None
+        a.load_models("cuda", need_onset=False, log=lambda *_: None)
+        a._onset_model("cuda", lambda *_: None)
+        self.assertIsNone(a._asr)                 # unloaded before large-v3
+        a.load_models("cuda", need_onset=False, log=lambda *_: None)
+        self.assertIsNone(a._onset)               # and the other way round
+
+    def test_big_gpu_keeps_both(self):
+        a = self.asr
+        self.fake()
+        a._low_vram = False
+        a._asr, a._onset = None, None
+        a.load_models("cuda", need_onset=False, log=lambda *_: None)
+        a._onset_model("cuda", lambda *_: None)
+        self.assertIsNotNone(a._asr)
+        self.assertIsNotNone(a._onset)
+
+    def test_out_of_memory_unloads_the_other_and_retries(self):
+        a = self.asr
+        self.fake(fail_while_other_loaded=True)
+        a._low_vram = False
+        a._asr, a._onset = None, None
+        a.load_models("cuda", need_onset=False, log=lambda *_: None)
+        a._onset_model("cuda", lambda *_: None)
+        self.assertIsNone(a._asr)
+        self.assertIsNotNone(a._onset)
+
+    def test_timing_is_skipped_not_fatal(self):
+        a = self.asr
+
+        def load(path, device):
+            raise RuntimeError("CUDA failed with error out of memory")
+        a._load = load
+        a._low_vram = True
+        a._asr, a._onset = None, None
+        self.assertIsNone(a._onset_or_none("cuda", lambda *_: None))
+        raw = [(0, 16000 * 3, "一、二、三、四")]
+        self.assertEqual(a._split_countdowns(None, raw, "cuda", lambda *_: None), 0)
+        self.assertEqual(raw, [(0, 16000 * 3, "一、二、三、四")])
+
+    def test_cpu_is_never_low_vram(self):
+        self.assertFalse(self.asr.low_vram("cpu"))
 
 
 if __name__ == "__main__":

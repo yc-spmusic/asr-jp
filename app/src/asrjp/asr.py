@@ -33,16 +33,16 @@ def load_models(device="cuda", need_onset=True, log=print):
     global _asr, _onset
     if _asr is None:
         log("載入轉寫模型…")
-        _asr = _load(paths.ASR_MODEL(), device)
+        _asr = _load_making_room(paths.ASR_MODEL(), device, "onset", log)
     if need_onset and _onset is None:
         log("載入起點偵測模型…")
-        _onset = _load(paths.ONSET_MODEL(), device)
+        _onset = _load_making_room(paths.ONSET_MODEL(), device, "asr", log)
     return _asr, _onset
 
 
 def release():
-    global _asr, _onset
-    _asr = _onset = None
+    _drop("asr")
+    _drop("onset")
 
 
 def transcribe(audio_path, out_dir, device="cuda", log=print, step=None):
@@ -79,6 +79,7 @@ def transcribe(audio_path, out_dir, device="cuda", log=print, step=None):
         text = _transcribe_one(asr, clip)
         if text:
             raw.append((r["start"], r["end"], text))
+    del asr     # a local reference would keep the model alive when it is unloaded for large-v3
 
     step(len(regions), len(regions), "時間校正")
     onset_splits = _split_onsets(audio, raw, device, log)
@@ -112,12 +113,89 @@ def _transcribe_one(model, clip):
     return "".join(x.text for x in segs).strip()
 
 
+LOW_VRAM_MIB = 5000     # below this the two Whisper models take turns on the GPU
+_low_vram = None
+
+
+def _vram_total_mib():
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        return min(int(x) for x in out.split())
+    except Exception:
+        return None
+
+
+def low_vram(device):
+    """A 4 GB laptop GPU holds either model but, after an hour of audio, not
+    both: anime-whisper's allocator keeps what the long pass grew to, and
+    loading large-v3 next to it ran out of memory (RTX 3050 Laptop, 70 min)."""
+    global _low_vram
+    if device != "cuda":
+        return False
+    if _low_vram is None:
+        total = _vram_total_mib()
+        _low_vram = total is None or total < LOW_VRAM_MIB
+    return _low_vram
+
+
+def is_oom(e):
+    return "out of memory" in str(e).lower()
+
+
+def _drop(which):
+    global _asr, _onset
+    import gc
+    m = _asr if which == "asr" else _onset
+    if m is None:
+        return False
+    try:
+        m.model.unload_model()
+    except Exception:
+        pass
+    if which == "asr":
+        _asr = None
+    else:
+        _onset = None
+    gc.collect()
+    return True
+
+
+def _load_making_room(path, device, other, log):
+    """Load a model; if the GPU is full, unload the other one and try once more."""
+    if low_vram(device):
+        _drop(other)
+    try:
+        return _load(path, device)
+    except RuntimeError as e:
+        if not is_oom(e) or not _drop(other):
+            raise
+        log("  顯示記憶體不足,先卸載另一個模型再載入")
+        return _load(path, device)
+
+
 def _onset_model(device, log):
     global _onset
     if _onset is None:
         log("  載入起點偵測模型…")
-        _onset = _load(paths.ONSET_MODEL(), device)
+        _onset = _load_making_room(paths.ONSET_MODEL(), device, "asr", log)
     return _onset
+
+
+def _onset_or_none(device, log):
+    """Timing refinement is an improvement, not a requirement: if large-v3
+    cannot be placed, keep the cue timing the energy gate gave rather than
+    losing a transcription that may have taken half an hour."""
+    try:
+        return _onset_model(device, log)
+    except RuntimeError as e:
+        if not is_oom(e):
+            raise
+        log("  ⚠ 顯示記憶體不足,略過起點與倒數的時間校正(字幕仍會產出)")
+        return None
 
 
 def _words(model, clip, only_numerals=False):
@@ -134,11 +212,19 @@ def _split_onsets(audio, raw, device, log):
             if ONOMA_PREFIX.match(t) and (e - s) / SR > MIN_ONSET + 0.3]
     if not todo:
         return 0
-    model = _onset_model(device, log)
+    model = _onset_or_none(device, log)
+    if model is None:
+        return 0
     added, n = [], 0
     for i in todo:
         s, e, t = raw[i]
-        ws = _words(model, audio[s:e])
+        try:
+            ws = _words(model, audio[s:e])
+        except RuntimeError as err:
+            if not is_oom(err):
+                raise
+            log("  ⚠ 顯示記憶體不足,其餘起點校正略過")
+            break
         if not ws:
             continue
         onset = ws[0].start
@@ -162,7 +248,9 @@ def _split_countdowns(audio, raw, device, log):
            if len(count_positions(t)) >= 3 and (e - s) / SR > 1.5]
     if not idx:
         return 0
-    model = _onset_model(device, log)
+    model = _onset_or_none(device, log)
+    if model is None:
+        return 0
     added, drop, n = [], set(), 0
     for i in idx:
         s, e, t = raw[i]
@@ -172,7 +260,12 @@ def _split_countdowns(audio, raw, device, log):
             chunks[0] = t[:pos[0]].strip() + chunks[0]
         if len(chunks) < 3:
             continue
-        ws = _words(model, audio[s:e], only_numerals=True)
+        try:
+            ws = _words(model, audio[s:e], only_numerals=True)
+        except RuntimeError as err:
+            if not is_oom(err):
+                raise
+            ws = []           # fall back to even spacing below
         if len(ws) == len(chunks):
             starts = [s + int(w.start * SR) for w in ws]
         else:

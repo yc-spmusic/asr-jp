@@ -30,6 +30,9 @@ BUSY_MSG = ("另一個音聲字幕化正在處理音檔。兩個同時跑會讓�
             "(CUDA out of memory),請等它完成或先關掉它再開始。")
 
 
+LOCK_NAME = r"Global\asrjp_run"
+
+
 @contextlib.contextmanager
 def gpu_lock():
     """One run per machine. A named mutex, not a lock file: Windows drops it
@@ -42,7 +45,7 @@ def gpu_lock():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.restype = ctypes.c_void_p
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    h = k32.CreateMutexW(None, False, r"Global\asrjp_run")
+    h = k32.CreateMutexW(None, False, LOCK_NAME)
     taken = ctypes.get_last_error() == 183          # ERROR_ALREADY_EXISTS
     try:
         if taken:
