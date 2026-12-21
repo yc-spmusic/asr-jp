@@ -14,7 +14,7 @@
 2. 開工作分支／worktree（`gh-collab-global.mjs wt new --issue N`），用明確路徑暫存與提交，保留別人的修改。
 3. 跑與變更相稱的測試；之後再改內容，重跑受影響的部分。
 4. 由 fresh-context 驗證者檢查需求、diff 與原始證據，主代理作最終判斷。
-5. 交件：`gh-collab-global.mjs plan`／`pr --ready` 開 PR，建議寫規格、修法、相依（相依＝要動的其他 repo、容器、服務、排程）；同一批 Issue 用一個 PR（`--issue N,M`），大型 Issue 分批用 `--partial`。驗證結果寫在 PR，不另寫 log。自己合併。
+5. 交件：`gh-collab-global.mjs plan`／`pr --ready` 開 PR，建議寫規格、修法、相依（相依＝要動的其他 repo、容器、服務、排程），並必寫「成果檢查」（正式環境看什麼、去哪看、多久出現一次；policy §證據與完成）；同一批 Issue 用一個 PR（`--issue N,M`），大型 Issue 分批用 `--partial`。驗證結果寫在 PR，不另寫 log。自己合併。
 
 ## 動到邊界
 

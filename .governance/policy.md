@@ -69,14 +69,19 @@
 ## 開始工作
 
 目標：session 之間不互撞、不重做，工作隨時可由別人接手；手上的工作由有上下文的 session 一次做完，需要才交給別的 session。
-驗證：health `worktrees`（主線工作目錄乾淨、worktree 放對位置）；沒推上去的工作：health `unpushed`。
-限制：不改別的 session 正在改的工作樹，不終止別人的程序；動到系統邊界（組織、Hub、平台、worker、知識、權限）先讀 `spm-architecture` 的 `v3.2/憲法.md`。
+驗證：health `worktrees`（主線工作目錄乾淨、worktree 放對位置）；沒推上去的工作：health `unpushed`；Miu 相關的 GitHub 內容沒有信箱、電話樣式：health `miu-privacy`（人名、信件內容抓不到，靠寫的人用代稱）。
+限制：不改別的 session 正在改的工作樹，不終止別人的程序；跨 session 只走 GitHub 是為了工程工作，個人助理 Miu 是例外：Miu 的待辦、交辦與擁有者的私人資料不進 GitHub（Issue、PR、留言都算），只存在 Miu 本機（登記在 Miu 的任務庫，會自動執行的照憲法原則 7 另行登記）；寫 `miu-assistant` 的 Issue／PR 只寫程式與重現步驟，信箱、電話、人名、信件內容用代稱（憲法責任表「個人助理」列、原則 4；擁有者 2026-12-14）；動到系統邊界（組織、Hub、平台、worker、知識、權限）先讀 `spm-architecture` 的 `v3.2/憲法.md`。
 
 ## 證據與完成
 
-目標：說「完成」的東西真的完成：程式已在主線、測試過、Issue 列的項目都做到。
-驗證：health `full-check`；Issue 關了但沒有任何合併指到它：health `unpushed`。
-限制：沒跑過的驗證不得寫成通過；提案者不能自己驗收（憲法第 15 條）：小改動由測試驗收，一般以上由獨立的 session（fresh context）審原始 diff（擁有者 2026-11-26 決定；agent-scripts 的 PR 由交件時的架構獨立判定執行）。
+目標：「完成」是正式環境看得到預期結果，不是程式合併、測試過（擁有者 2026-12-22，spm-agent-platform#359 D1；憲法目的 4「每個 agent 有成品、驗收」、原則 15）。三種狀態分開：已合併（程式進主線、測試過，Issue 開著）；已上線（部署了、開關打開了，Issue 開著、標「觀察中」並寫明哪一天驗）；完成（正式環境出現預期結果，證據貼在 Issue，而且這個結果已登記成每天檢查）。只有「完成」才能關 Issue。
+驗證：health `outcome-evidence`（近 14 天以 completed 關閉、卻沒有「成果證據」留言的 Issue）、`full-check`；關了但沒有任何合併指到的 Issue：health `unpushed`。
+限制：
+- 開關關著、等擁有者、等別的 session，都不算完成：Issue 留著，標「等擁有者」或「卡住」。
+- 一個 Issue 列了多步，只要有一步沒做就不能關；要分出去的步驟，先開新 Issue 並把連結貼上，才能關原單。
+- 每個 Issue 與 PR 都要有「成果檢查」一節（與規格／修法／相依／驗證並列）：在正式環境看什麼才知道有用、去哪裡看（哪張表、哪個頻道、哪個指標）、多久應該出現一次。寫不出成果檢查的功能先不做。
+- 證據來自檢查，不是提案者宣稱（憲法第 15 條）：關單前留一則含「成果證據」的 Issue 留言（`gh-collab-global.mjs checkpoint --issue N --done "成果證據：…"`），貼檢查產生的紀錄、訊息或指標，並說明已登記的每日檢查。
+- 沒跑過的驗證不得寫成通過；提案者不能自己驗收：小改動由測試驗收，一般以上由獨立的 session（fresh context）審原始 diff（擁有者 2026-11-26 決定；agent-scripts 的 PR 由交件時的架構獨立判定執行）。
 
 ## 授權與 Git
 
